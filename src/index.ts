@@ -52,6 +52,8 @@ export interface Config {
   pendingTimeoutMs: number
   /** collect 时读日志尾部的字节上限（大日志不全读进内存）。 */
   logTailBytes: number
+  /** Windows 上执行 command 用的 shell。**默认 bash**：cmd 的 /s 会剥外层引号，含引号的命令会被截断。 */
+  shellPath: string
 }
 
 export const Config = z.object({
@@ -59,6 +61,7 @@ export const Config = z.object({
   tasksRoot: z.string().default(''),
   pendingTimeoutMs: z.number().default(120_000),
   logTailBytes: z.number().default(8192),
+  shellPath: z.string().default('bash'),
 })
 
 /** node:fs 的最小面（与 tailFile 的形参对齐——显式传依赖，不在被测模块里直接抓全局）。 */
@@ -209,8 +212,11 @@ export function apply(ctx: Context, config: Config): void {
             cwd,
             taskId,
             '--',
-            // 整条命令交给系统 shell（bash 语法请自写 bash -c "..."）
-            ...(isWin ? ['cmd', '/d', '/s', '/c', command] : ['/bin/sh', '-c', command]),
+            // 整条命令交给 shell。Windows 上**默认用 bash 而不是 cmd**：
+            // 2026-10-30 实测，`cmd /d /s /c` 的 /s 会剥掉外层引号，于是
+            // `node -e "console.log('START' + ...)"` 被截成「Unterminated string constant」；
+            // 同一条命令 `bash -c` 正常。shellPath 可在配置里覆盖（如改成 pwsh）。
+            ...(isWin ? [config.shellPath, '-c', command] : ['/bin/sh', '-c', command]),
           ], {
             detached: true,
             windowsHide: true,
@@ -230,6 +236,11 @@ export function apply(ctx: Context, config: Config): void {
           ok: true,
           text: '✓ 已提交 ' + taskId + '\n'
             + '· 命令：' + command + '\n'
+            // 诊断行：把「插件以为自己在用什么 shell」印出来。
+            // 2026-10-30 排查「改了代码但运行时行为没变」时加的——没有它，
+            // 只能靠猜加载了哪份代码；有了它，一眼能看出 config 与平台判断的真值。
+            + '· shell：' + (process.platform === 'win32' ? config.shellPath : '/bin/sh')
+            + '（platform=' + process.platform + '，config.shellPath=' + String(config.shellPath) + '）\n'
             + '· 工作目录：' + cwd + '\n'
             + '· 启动器 pid：' + String(launcherPid ?? '?') + '（约 150ms 内退出；真执行体 pid 由账本 started 事件记录）\n'
             + '· 账本：' + paths.ledger + '\n'
@@ -250,7 +261,10 @@ export function apply(ctx: Context, config: Config): void {
         const elapsed = s.fold.elapsedMs !== null ? ' · 耗时 ' + String(Math.round(s.fold.elapsedMs / 1000)) + 's' : ''
         return {
           ok: true,
-          text: '任务 ' + taskId + ' → **' + s.fold.state + '**（存活 ' + s.fold.liveness + '）' + elapsed + '\n'
+          text: '任务 ' + taskId + ' → **' + s.fold.state + '**'
+            // 终态不报存活：'done 但 存活 dead' 读起来像出事，其实只是进程跑完退了
+            + (s.fold.state === 'running' || s.fold.state === 'pending' ? '（存活 ' + s.fold.liveness + '）' : '')
+            + elapsed + '\n'
             + '· ' + s.fold.reason
             + '\n· pid：' + (s.pid !== undefined ? String(s.pid) : '账本未记录')
             + (s.badLines > 0 ? '\n⚠ 账本有 ' + String(s.badLines) + ' 行无法解析（被外力改过或写坏），读数可能不完整' : '')

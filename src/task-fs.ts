@@ -18,9 +18,10 @@ export interface TasksRootConfig {
 
 /** 任务根目录：配置优先，其次 DSH_HOME。 */
 export function resolveTasksRoot(config: TasksRootConfig, env: { DSH_HOME?: string }, home: string): string {
-  if (config.tasksRoot.trim() !== '') return config.tasksRoot.trim()
+  if (config.tasksRoot.trim() !== '') return config.tasksRoot.trim().replace(/\\/g, '/')
   const root = env.DSH_HOME !== undefined && env.DSH_HOME.trim() !== '' ? env.DSH_HOME.trim() : home + '/.dsh'
-  return root + '/durable-tasks'
+  // 统一成正斜杠：process.cwd()/DSH_HOME 在 Windows 上带反斜杠，混拼会产出 `E:\alice\.dsh/durable-tasks`
+  return (root + '/durable-tasks').replace(/\\/g, '/')
 }
 
 /**

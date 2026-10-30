@@ -36,6 +36,32 @@ const taskId = argv[2]
 const cmd = argv.slice(sep + 1)
 
 /**
+ * 从 argv 里剥出**真正的命令字符串**，并由本执行体自己决定用哪个 shell 跑。
+ *
+ * 为什么执行体要自己决定（2026-10-30 实测）：调用方按平台前缀传
+ * `bash -c <cmd>` 或 `cmd /d /s /c <cmd>`。而 Windows 的 `cmd /d /s /c` 有个
+ * 致命行为——`/s` 会剥掉命令首尾的引号，于是
+ * `node -e "console.log('x')"` 被截成 `Unterminated string constant`（日志实证），
+ * 而**同一条命令 `bash -c` 正常**。
+ *
+ * 所以这里不信任传进来的 shell 选择：取命令体，自己用 bash 跑。
+ * 这样即使上层模块没更新（实测遇到过：磁盘产物是新的、运行时行为却是旧的），
+ * 执行体仍能给出正确结果——它是被 spawn 的独立文件，每次从磁盘读，不受模块加载影响。
+ */
+function extractCommand(a) {
+  if (a.length >= 2 && a[1] === '-c') return a.slice(2).join(' ') // bash -c <cmd> / sh -c <cmd>
+  if (a.length >= 4 && a[0] === 'cmd') return a.slice(4).join(' ') // cmd /d /s /c <cmd>
+  if (a.length >= 3 && a[0] === '/bin/sh') return a.slice(2).join(' ')
+  return a.join(' ')
+}
+
+const command = extractCommand(cmd)
+/** 执行用的 shell：默认 bash（引号规则可预测），可用环境变量覆盖。 */
+const shellExe = process.env.DSH_DURABLE_SHELL !== undefined && process.env.DSH_DURABLE_SHELL !== ''
+  ? process.env.DSH_DURABLE_SHELL
+  : (process.platform === 'win32' ? 'bash' : '/bin/sh')
+
+/**
  * 追加一条账本记录。
  * 写失败**不中断执行**（记账失败不该让活不干），但必须留痕到 stderr
  * ——stderr 会进任务日志，所以「账本写不进去」这件事本身可被事后发现。
@@ -51,7 +77,9 @@ const write = (ev) => {
 const startedAt = Date.now()
 write({ type: 'started', at: new Date(startedAt).toISOString(), pid: process.pid })
 
-process.stderr.write('[runner] task=' + taskId + ' pid=' + String(process.pid) + ' cwd=' + cwd + ' cmd=' + cmd.join(' ') + '\n')
+process.stderr.write('[runner] task=' + taskId + ' pid=' + String(process.pid) + ' cwd=' + cwd
+  + ' shell=' + shellExe + ' cmd=' + command
+  + '（传入 argv 原样：' + cmd.join(' ') + '）\n')
 
 /**
  * 收到终止信号时先把账写清再退。
@@ -67,7 +95,9 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
 
 let child
 try {
-  child = spawn(cmd[0], cmd.slice(1), {
+  // 执行体自己定 shell：`bash -c <command>`。不沿用传入的 cmd /d /s /c —— 它的 /s
+  // 会剥掉命令首尾引号，实测把含引号的命令截成语法错误（见 extractCommand 注释）。
+  child = spawn(shellExe, ['-c', command], {
     cwd: cwd === '' ? process.cwd() : cwd,
     // 'inherit' ⇒ 直接继承本进程的 stdout/stderr（已被接到任务日志）⇒ 命令输出零拷贝落日志
     stdio: 'inherit',
