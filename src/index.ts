@@ -128,6 +128,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'durable_task',
+    deferLoading: true,
     description:
       '跨重启的长任务执行器。**与 run_in_background 的分工**：秒级 / 纯计算 / 结果马上要的活 → run_in_background（更轻）；'
       + '分钟级 / 有外部副作用 / **必须活过 web 重启**的活 → durable_task。'
