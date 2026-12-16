@@ -1,7 +1,7 @@
 {
   "name": "dsh-durable-task",
-  "version": "0.1.0",
-  "description": "跨重启的长任务执行器：经孤儿化启动器 spawn-detached.mjs 把命令交给脱离 web 进程树的子进程执行，append-only JSONL 账本记录生命周期（最后一条即当前状态），web 重启后仍可查询与收结果。解决「长活绑在 web 进程上，重启即丢」的缺口——官方 jobs 是进程内注册表，进程终止即消失。",
+  "version": "0.2.0",
+  "description": "跨重启的长任务执行器：经孤儿化启动器 spawn-detached.mjs 把命令交给脱离 web 进程树的子进程执行，append-only JSONL 账本记录生命周期（最后一条可识别事件即当前状态），web 重启后仍可查询与收结果。0.2.0 起区分退出码/未知结果/取消，取消以 runner 身份心跳为门槛且只承诺 OS 终止原语覆盖范围。",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -30,6 +30,6 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test tests/ledger.test.mjs"
+    "test": "node --test tests/*.test.mjs"
   }
 }

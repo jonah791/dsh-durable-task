@@ -38,7 +38,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { foldState, parseLedger, serializeEvent, type LedgerEvent } from './ledger.js'
-import { newTaskId, probePid, resolveTasksRoot, tailFile, taskPaths, TASK_ID_PATTERN } from './task-fs.js'
+import { buildRunnerEnv, newTaskId, probePid, resolveTasksRoot, tailFile, taskPaths, TASK_ID_PATTERN } from './task-fs.js'
+import { createCancellation } from './cancel.js'
 
 export const name = 'durable-task'
 export const inject = ['tools'] as const
@@ -125,6 +126,7 @@ export function apply(ctx: Context, config: Config): void {
   // 本插件安装目录：lib/index.js → 上一级即包根，scripts/runner.mjs 在包根下
   const selfDir = join(import.meta.dirname, '..')
   const deps: Deps = { config, tasksRoot, selfDir }
+  const cancellation = createCancellation({ tasksRoot, pendingTimeoutMs: config.pendingTimeoutMs })
 
   ctx.tools.register(defineTool({
     name: 'durable_task',
@@ -133,8 +135,8 @@ export function apply(ctx: Context, config: Config): void {
       '跨重启的长任务执行器。**与 run_in_background 的分工**：秒级 / 纯计算 / 结果马上要的活 → run_in_background（更轻）；'
       + '分钟级 / 有外部副作用 / **必须活过 web 重启**的活 → durable_task。'
       + 'action=submit 提交（command 整条交给系统 shell；返回 taskId，**只在账本落盘成功后才返回**）；'
-      + 'status 查状态（running / done / failed / **dead**——dead = 账本停在 started 但进程已不在，与 failed 不同：活没干完）；'
-      + 'collect 收结果（状态 + 日志尾部）；cancel 取消（向执行体发 SIGTERM，终态由执行体自己写）；list 列出任务。'
+      + 'status 查状态（pending / running / done / failed / exited_unknown / dead / cancelled）。done 只表示 runner 报告直接子进程 exit=0，不证明业务成功或后代已停；exit 非零是 failed；exited_unknown = 有结束报告但缺有效整数退出码；failed 还可能是 runner 自己收到信号，不意味着其后代已停；dead = runner 不在且没写终态；cancelled = 取消流程确认 runner 不再存活、账本完整且无既有终态后追加，范围只覆盖 taskkill /T /F 或原进程组实际处理到的进程，不是任意树空的证明。'
+      + 'collect 收结果（状态 + 日志尾部）；cancel 取消（先凭 started.token、新鲜心跳与 pid 存活确认目标仍是本任务 runner，才调用系统终止原语；旧任务无 token 不自动强杀；若已有终态则保留，不改写）；list 列出任务。'
       + '执行体经孤儿化启动器脱离 web 进程树，所以 web 重启不会杀掉它——这是它与 run_in_background 的根本区别。',
     parameters: {
       action: { type: 'string', required: true, description: 'submit | status | collect | cancel | list' },
@@ -223,6 +225,8 @@ export function apply(ctx: Context, config: Config): void {
             windowsHide: true,
             stdio: 'ignore',
             cwd,
+            // Windows 的 runner 从该环境变量取 shell；只放在 argv/诊断文本里会被它忽略。
+            env: buildRunnerEnv(process.platform, config.shellPath, process.env),
           })
           launcherPid = launcher.pid
           launcher.unref()
@@ -256,6 +260,10 @@ export function apply(ctx: Context, config: Config): void {
       if (!TASK_ID_PATTERN.test(taskId)) {
         return { ok: false, text: '✗ taskId 形状不对（应为 <14位时间戳>-<6位hex>）：' + taskId }
       }
+      if (action === 'cancel') {
+        return await cancellation.cancel(taskId)
+      }
+
       const s = stateOf(deps, taskId)
 
       if (action === 'status') {
@@ -284,25 +292,6 @@ export function apply(ctx: Context, config: Config): void {
             + '--- 日志尾部（最多 ' + String(config.logTailBytes) + ' 字节）---\n'
             + (tail === '' ? '（无日志：文件不存在或为空）' : tail),
         }
-      }
-
-      if (action === 'cancel') {
-        if (s.fold.state === 'done' || s.fold.state === 'failed') {
-          return { ok: false, text: '任务已是终态（' + s.fold.state + '），无需取消' }
-        }
-        if (s.pid === undefined) {
-          return { ok: false, text: '✗ 账本没有 pid 可杀。当前状态 ' + s.fold.state + '——若判定执行体根本没起来，按 dead 处理并重派' }
-        }
-        if (probePid(s.pid) !== true) {
-          return { ok: false, text: '✗ pid ' + String(s.pid) + ' 当前不存活（状态 ' + s.fold.state + '），无需取消' }
-        }
-        try {
-          process.kill(s.pid, 'SIGTERM')
-        } catch (err) {
-          return { ok: false, text: '✗ 发送 SIGTERM 失败：' + String(err) }
-        }
-        // 不在这里写终态：执行体的信号处理会写 failed。双写会让账本出现两条终态。
-        return { ok: true, text: '✓ 已向 pid ' + String(s.pid) + ' 发 SIGTERM。终态由执行体写入账本，稍后用 status 复查' }
       }
 
       return { ok: false, text: '✗ 未知 action：' + action + '（可用 submit / status / collect / cancel / list）' }

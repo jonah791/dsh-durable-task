@@ -20,7 +20,9 @@
  * 只用 node 内建——少一个构建环节就少一处能腐化的地方。
  */
 import { spawn } from 'node:child_process'
-import { appendFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { appendFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 const argv = process.argv.slice(2)
 const sep = argv.indexOf('--')
@@ -74,17 +76,43 @@ const write = (ev) => {
   }
 }
 
+/**
+ * 本任务的进程身份凭据：token 持久在 started 里，心跳每次带同一 token。
+ * cancel 只有在账本 token、新鲜心跳和 pid 探活三者都对上时才强杀，避免把
+ * 复用同一 pid 的无关进程当成 runner。旧 runner 没有 token，不支持自动强杀。
+ */
+const token = randomBytes(16).toString('hex')
+const heartbeatPath = join(dirname(ledgerPath), 'runner.heartbeat')
+let heartbeatWriteFailed = false
+function writeHeartbeat() {
+  try {
+    writeFileSync(heartbeatPath, JSON.stringify({ token, at: new Date().toISOString() }) + '\n', 'utf8')
+    heartbeatWriteFailed = false
+  } catch (err) {
+    if (!heartbeatWriteFailed) {
+      heartbeatWriteFailed = true
+      process.stderr.write('[runner] runner.heartbeat 写入失败（cancel 将无法确认 runner 身份）: ' + String(err) + '\n')
+    }
+  }
+}
+
 const startedAt = Date.now()
-write({ type: 'started', at: new Date(startedAt).toISOString(), pid: process.pid })
+write({ type: 'started', at: new Date(startedAt).toISOString(), pid: process.pid, token })
+writeHeartbeat()
+const heartbeatTimer = setInterval(writeHeartbeat, 200)
+process.once('exit', () => {
+  clearInterval(heartbeatTimer)
+  try { unlinkSync(heartbeatPath) } catch { /* 已被杀或文件不在了：留下旧心跳也会在 2s 后过期 */ }
+})
 
 process.stderr.write('[runner] task=' + taskId + ' pid=' + String(process.pid) + ' cwd=' + cwd
   + ' shell=' + shellExe + ' cmd=' + command
   + '（传入 argv 原样：' + cmd.join(' ') + '）\n')
 
 /**
- * 收到终止信号时先把账写清再退。
- * 不写的话账本永远停在 started ⇒ 下一个人看到「running」，
- * 而那个 running 是假的（终止是我自己干的）。这是「账本必须自洽」的底线。
+ * 收到终止信号时按旧行为写 failed 再退。注意：这只能说明 runner 收到信号，
+ * **没有终止 shell/其后代**；且 Windows 上 Node 的 SIGTERM 直接终止进程、handler 不执行。
+ * 新的 cancel 路径使用不可捕获的强杀，不依赖这个 handler 写终态。
  */
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   process.on(sig, () => {

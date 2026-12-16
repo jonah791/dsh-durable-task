@@ -16,7 +16,7 @@
  */
 
 /** 账本里允许的事件类型。**闭集**：未知类型按坏行计入 badLines，不猜语义。 */
-export type LedgerEventType = 'submitted' | 'started' | 'finished' | 'failed'
+export type LedgerEventType = 'submitted' | 'started' | 'finished' | 'failed' | 'cancelled'
 
 /** 一条账本记录。除 type 外全部可选——缺字段是常态，判定要能容。 */
 export interface LedgerEvent {
@@ -25,12 +25,16 @@ export interface LedgerEvent {
   at?: string
   /** `started` 带：执行体 pid。缺了表示「不知道」，不表示「死了」。 */
   pid?: number
-  /** `finished` 带：退出码。 */
+  /** `started` 带：新 runner 的随机身份 token。旧账本没有；cancel 据此拒绝强杀无凭据任务。 */
+  token?: string
+  /** `finished` 带：退出码。只有整数 0 才是成功；缺失/非整数不能确认结果。 */
   exitCode?: number
   /** `finished` / `failed` 带：耗时毫秒。 */
   durationMs?: number
   /** `failed` 带：错误说明（写给人看）。 */
   error?: string
+  /** `cancelled` 带：取消如何被确认（写给人看）。 */
+  reason?: string
 }
 
 /**
@@ -38,7 +42,7 @@ export interface LedgerEvent {
  * `dead` 独立成态——**它不等于 failed**：failed 是「跑完了但失败」，dead 是
  * 「账本说它还在跑，可进程没了」。两者的下一步动作不同（前者收结果，后者重派）。
  */
-export type TaskState = 'unknown' | 'pending' | 'running' | 'done' | 'failed' | 'dead'
+export type TaskState = 'unknown' | 'pending' | 'running' | 'done' | 'failed' | 'exited_unknown' | 'dead' | 'cancelled'
 
 /**
  * 进程存活**三态**。单独一维、不与 state 合并——因为「读不到」和「不存在」必须分开：
@@ -69,9 +73,9 @@ export interface FoldResult {
   elapsedMs: number | null
 }
 
-const EVENT_TYPES: readonly LedgerEventType[] = ['submitted', 'started', 'finished', 'failed']
+const EVENT_TYPES: readonly LedgerEventType[] = ['submitted', 'started', 'finished', 'failed', 'cancelled']
 
-/** 类型守卫：只认闭集里的四个值。 */
+/** 类型守卫：只认闭集里的五个值。 */
 export function isLedgerEventType(v: unknown): v is LedgerEventType {
   return typeof v === 'string' && (EVENT_TYPES as readonly string[]).includes(v)
 }
@@ -84,9 +88,11 @@ export function parseEvent(v: unknown): LedgerEvent | null {
   const out: LedgerEvent = { type: o.type }
   if (typeof o.at === 'string') out.at = o.at
   if (typeof o.pid === 'number' && Number.isFinite(o.pid)) out.pid = o.pid
+  if (typeof o.token === 'string' && o.token !== '') out.token = o.token
   if (typeof o.exitCode === 'number' && Number.isFinite(o.exitCode)) out.exitCode = o.exitCode
   if (typeof o.durationMs === 'number' && Number.isFinite(o.durationMs)) out.durationMs = o.durationMs
   if (typeof o.error === 'string') out.error = o.error
+  if (typeof o.reason === 'string') out.reason = o.reason
   return out
 }
 
@@ -155,12 +161,22 @@ export function foldState(events: readonly LedgerEvent[], opts: FoldOptions): Fo
 
   switch (last.type) {
     case 'finished':
-      return { ...base, state: 'done', reason: '已跑完（exit=' + String(last.exitCode ?? '?') + '）' }
+      if (last.exitCode === 0) {
+        return { ...base, state: 'done', reason: 'runner 报告直接子进程 exit=0（仅此报告；不证明后代已停或业务已完成）' }
+      }
+      if (typeof last.exitCode === 'number' && Number.isInteger(last.exitCode)) {
+        return { ...base, state: 'failed', reason: '已结束但失败（exit=' + String(last.exitCode) + '，非零退出码）' }
+      }
+      // finished 只说明执行体留下了收尾事件，不说明命令成功。缺失或畸形退出码时
+      // 单独给 exited_unknown（已结束但结果未知），既不是空账本的 unknown，也不是 done/failed。
+      return { ...base, state: 'exited_unknown', reason: '账本末条 finished 缺少有效整数 exitCode ⇒ 已结束但结果未知，不判成功也不判失败' }
     case 'failed':
       return { ...base, state: 'failed', reason: '执行失败：' + (last.error !== undefined && last.error !== '' ? last.error : '无错误说明') }
+    case 'cancelled':
+      return { ...base, state: 'cancelled', reason: '已取消：' + (last.reason !== undefined && last.reason !== '' ? last.reason : '已记录取消终态（未附确认范围）') }
     case 'started': {
       if (opts.pidAlive === true) {
-        return { ...base, state: 'running', reason: '进程存活（pid=' + String(last.pid ?? '?') + '）' }
+        return { ...base, state: 'running', reason: '探到同号进程存在（pid=' + String(last.pid ?? '?') + '；仅存活探测，cancel 会另行核验 runner 身份）' }
       }
       if (opts.pidAlive === false) {
         return { ...base, state: 'dead', reason: '⚠ 账本停在 started，但 pid=' + String(last.pid ?? '?') + ' 已不在 ⇒ 任务没跑完就没了（这不是 failed：活没干完）' }
